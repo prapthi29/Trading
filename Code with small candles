@@ -1,0 +1,117 @@
+//@version=5
+strategy("Heikin-Ashi 5m: Buy above prev red / Sell below prev green (Strategy) with body filter (fixed qty)",
+  overlay=true,
+  default_qty_type=strategy.percent_of_equity,
+  default_qty_value=2,
+  pyramiding=1,
+  initial_capital=10000,
+  commission_type=strategy.commission.percent,
+  commission_value=0.0)
+
+// ---------------- Inputs ----------------
+res_input = input.timeframe("5", "HA Timeframe")
+compare_mode = input.string("High/Low", "Compare With", options=["High/Low", "Close/Close"])
+show_ha = input.bool(true, "Show Heikin-Ashi Coloring")
+allow_shorts = input.bool(false, "Allow Shorts (open short on sell signal)")
+qty_pct = input.float(2.0, "Position Size (% equity)", minval=0.1, step=0.1)
+use_sl = input.bool(false, "Use Stop-Loss")
+sl_pct = input.float(1.0, "Stop-Loss (%)", minval=0.1, step=0.1)
+use_tp = input.bool(false, "Use Take-Profit")
+tp_pct = input.float(2.0, "Take-Profit (%)", minval=0.1, step=0.1)
+
+// Body size filter (price units)
+body_threshold = input.float(5.0, "Max body size (|open - close|) to allow signal", minval=0.0, step=0.1)
+
+// ---------------- Fetch HA series ----------------
+ha_sym = ticker.heikinashi(syminfo.tickerid)
+ha_o = request.security(ha_sym, res_input, open,  gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+ha_h = request.security(ha_sym, res_input, high,  gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+ha_l = request.security(ha_sym, res_input, low,   gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+ha_c = request.security(ha_sym, res_input, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+// ---------------- Candle type ----------------
+is_bull = ha_c > ha_o
+is_bear = ha_c < ha_o
+prev_bull = is_bull[1]
+prev_bear = is_bear[1]
+
+// ---------------- Body sizes (current and previous) ----------------
+curr_body = math.abs(ha_c - ha_o)
+prev_body = math.abs(ha_c[1] - ha_o[1])
+body_filter = (curr_body < body_threshold) or (prev_body < body_threshold)
+
+// ---------------- Comparison selection ----------------
+useHighLow = compare_mode == "High/Low"
+
+// ---------------- Entry / Exit conditions (with body filter) ----------------
+raw_buy  = is_bull and prev_bear and (useHighLow ? (ha_c > ha_h[1]) : (ha_c > ha_c[1]))
+buy_cond  = raw_buy and body_filter
+
+raw_sell = is_bear and prev_bull and (useHighLow ? (ha_c < ha_l[1]) : (ha_c < ha_c[1]))
+sell_cond = raw_sell and body_filter
+
+// ---------------- Compute order quantity (convert percent-of-equity -> qty at current price) ----------------
+// Avoid dividing by zero; use nz and a small guard
+price_now = close == 0 ? ha_c : close
+// amount_in_currency we want to risk/use = equity * qty_pct / 100
+amount_currency = strategy.equity * qty_pct / 100.0
+order_qty = amount_currency / price_now
+order_qty := order_qty <= 0 ? 0 : order_qty  // guard negative/zero
+
+// ---------------- Strategy execution ----------------
+strategy.risk.allow_entry_in(strategy.direction.long)
+strategy.risk.allow_entry_in(strategy.direction.short)
+
+long_entry_id  = "Long"
+short_entry_id = "Short"
+long_exit_id   = "Long Exit"
+short_exit_id  = "Short Exit"
+
+// Entries / Exits using computed qty
+if buy_cond
+    if strategy.position_size < 0
+        strategy.close(short_entry_id)
+    if order_qty > 0
+        strategy.entry(id=long_entry_id, direction=strategy.long, qty=order_qty)
+
+if sell_cond
+    if strategy.position_size > 0
+        strategy.close(long_entry_id)
+    if allow_shorts and order_qty > 0
+        strategy.entry(id=short_entry_id, direction=strategy.short, qty=order_qty)
+
+// ---------------- Attach SL/TP exits ----------------
+if use_sl or use_tp
+    if strategy.position_size > 0
+        entry_price = strategy.position_avg_price
+        loss_val = use_sl ? entry_price * sl_pct / 100.0 : na
+        profit_val = use_tp ? entry_price * tp_pct / 100.0 : na
+        stop_price = use_sl ? entry_price - loss_val : na
+        limit_price = use_tp ? entry_price + profit_val : na
+        strategy.exit(id=long_exit_id, from_entry=long_entry_id, stop=stop_price, limit=limit_price)
+    if strategy.position_size < 0
+        entry_price_s = strategy.position_avg_price
+        loss_val_s = use_sl ? entry_price_s * sl_pct / 100.0 : na
+        profit_val_s = use_tp ? entry_price_s * tp_pct / 100.0 : na
+        stop_price_s = use_sl ? entry_price_s + loss_val_s : na
+        limit_price_s = use_tp ? entry_price_s - profit_val_s : na
+        strategy.exit(id=short_exit_id, from_entry=short_entry_id, stop=stop_price_s, limit=limit_price_s)
+
+// ---------------- Plot HA coloring and markers (only when body_filter true) ----------------
+barcolor(show_ha ? (is_bull ? color.green : is_bear ? color.red : color.gray) : na)
+
+plotshape(buy_cond,  title="BUY Label", text="BUY",  style=shape.labelup,   location=location.belowbar, color=color.green, textcolor=color.white, size=size.small)
+plotshape(buy_cond,  title="BUY Arrow",               style=shape.triangleup, location=location.belowbar, color=color.green, size=size.large)
+plotshape(sell_cond, title="SELL Label", text="SELL", style=shape.labeldown, location=location.abovebar, color=color.red,   textcolor=color.white, size=size.small)
+plotshape(sell_cond, title="SELL Arrow",              style=shape.triangledown, location=location.abovebar, color=color.red,   size=size.large)
+
+// ---------------- Alerts ----------------
+alertcondition(buy_cond,  title="HA BUY Signal",  message="Heikin-Ashi BUY Signal")
+alertcondition(sell_cond, title="HA SELL Signal", message="Heikin-Ashi SELL Signal")
+
+// ---------------- Info label on last bar ----------------
+var label info = na
+if barstate.islast
+    label.delete(info)
+    info := label.new(bar_index, high, text="HA TF: " + res_input + " | Compare: " + compare_mode + " | BodyThr: " + str.tostring(body_threshold) + " | Qty%: " + str.tostring(qty_pct) + " | Shorts: " + str.tostring(allow_shorts),
+         xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_left, textcolor=color.white, size=size.small, color=color.new(color.blue, 80))
